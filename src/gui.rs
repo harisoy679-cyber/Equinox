@@ -372,7 +372,7 @@ impl App {
             })();
             let _ = tx.send(match result {
                 Ok(m) => m,
-                Err(e) => Msg::Failed(e.to_string()),
+                Err(e) => Msg::Failed(format!("{e:#}")),
             });
             ctx.request_repaint();
         });
