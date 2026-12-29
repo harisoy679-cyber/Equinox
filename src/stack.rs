@@ -1,4 +1,4 @@
-//! Pixel-wise combination (blending) of aligned frames.
+//! Pixel-wise combination of aligned frames, optimized for large astro stacks.
 
 use crate::frame::Frame;
 use anyhow::{bail, Result};
@@ -6,37 +6,22 @@ use clap::ValueEnum;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Blending / combination mode.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Mode {
-    /// Average: reduces noise
     Mean,
-    /// Median: removes moving objects and hot pixels
     Median,
-    /// Lighten: brightest pixel (star trails, light painting)
     Max,
-    /// Darken: darkest pixel
     Min,
-    /// Kappa-sigma clipped mean (rejects outliers such as satellites)
     Sigma,
-    /// Mean after dropping the N lowest and N highest values
     Minmax,
-    /// Additive sum (brightens, simulates a longer exposure)
     Sum,
-    /// Lighten with fading history (comet-like trails)
     Trails,
 }
 
 impl Mode {
     pub const ALL: [Mode; 8] = [
-        Mode::Mean,
-        Mode::Median,
-        Mode::Max,
-        Mode::Min,
-        Mode::Sigma,
-        Mode::Minmax,
-        Mode::Sum,
-        Mode::Trails,
+        Mode::Mean, Mode::Median, Mode::Max, Mode::Min,
+        Mode::Sigma, Mode::Minmax, Mode::Sum, Mode::Trails,
     ];
 
     pub fn label(&self) -> &'static str {
@@ -56,21 +41,16 @@ impl Mode {
 #[derive(Clone, Debug)]
 pub struct StackParams {
     pub mode: Mode,
-    /// Sigma clipping: reject values below mean - kappa_low * sigma.
     pub kappa_low: f32,
-    /// Sigma clipping: reject values above mean + kappa_high * sigma.
     pub kappa_high: f32,
-    /// Sigma clipping: maximum number of iterations.
     pub iterations: usize,
-    /// Min/max rejection: values dropped at each end.
     pub trim: usize,
-    /// Trails: history multiplier per frame (1.0 = plain lighten).
     pub decay: f32,
 }
 
 impl Default for StackParams {
     fn default() -> Self {
-        StackParams {
+        Self {
             mode: Mode::Mean,
             kappa_low: 2.5,
             kappa_high: 2.5,
@@ -81,13 +61,14 @@ impl Default for StackParams {
     }
 }
 
-/// Compact storage for an aligned frame: 16-bit with a sentinel for "no data".
+/// Compact aligned frame: 16-bit quantized samples with a NaN sentinel.
 pub struct Packed(pub Vec<u16>);
 
 const LO: f32 = -0.1;
 const SPAN: f32 = 1.6;
 pub const INVALID: u16 = u16::MAX;
 
+#[inline]
 pub fn encode(v: f32) -> u16 {
     if !v.is_finite() {
         INVALID
@@ -107,6 +88,7 @@ impl Packed {
     }
 }
 
+#[inline]
 fn mean(v: &[f32]) -> f32 {
     v.iter().sum::<f32>() / v.len() as f32
 }
@@ -119,8 +101,8 @@ fn reduce(p: &StackParams, v: &mut Vec<f32>) -> f32 {
     match p.mode {
         Mode::Mean => mean(v),
         Mode::Sum => v.iter().sum(),
-        Mode::Max => v.iter().cloned().fold(f32::MIN, f32::max),
-        Mode::Min => v.iter().cloned().fold(f32::MAX, f32::min),
+        Mode::Max => v.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+        Mode::Min => v.iter().copied().fold(f32::INFINITY, f32::min),
         Mode::Trails => {
             let mut acc = v[0];
             for &x in &v[1..] {
@@ -130,49 +112,88 @@ fn reduce(p: &StackParams, v: &mut Vec<f32>) -> f32 {
         }
         Mode::Median => {
             let mid = n / 2;
-            v.select_nth_unstable_by(mid, |a, b| a.partial_cmp(b).unwrap());
+            v.select_nth_unstable_by(mid, f32::total_cmp);
             let hi = v[mid];
             if n % 2 == 1 {
                 hi
             } else {
-                let lo = v[..mid].iter().cloned().fold(f32::MIN, f32::max);
-                (lo + hi) / 2.0
+                let lo = v[..mid].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                (lo + hi) * 0.5
             }
         }
         Mode::Minmax => {
-            v.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
-            let t = p.trim.min((n - 1) / 2);
-            mean(&v[t..n - t])
+            v.sort_unstable_by(f32::total_cmp);
+            let trim = p.trim.min((n - 1) / 2);
+            mean(&v[trim..n - trim])
         }
         Mode::Sigma => {
-            let mut s: &mut [f32] = &mut v[..];
+            let mut active = v.len();
             for _ in 0..p.iterations.max(1) {
-                let m = mean(s);
-                let var = s.iter().map(|x| (x - m) * (x - m)).sum::<f32>() / s.len() as f32;
-                let sd = var.sqrt();
+                let slice = &mut v[..active];
+                let m = mean(slice);
+                let variance = slice.iter().map(|x| (x - m) * (x - m)).sum::<f32>()
+                    / active as f32;
+                let sd = variance.sqrt();
                 if sd <= 1e-9 {
                     break;
                 }
                 let lo = m - p.kappa_low * sd;
                 let hi = m + p.kappa_high * sd;
                 let mut keep = 0;
-                for j in 0..s.len() {
-                    if s[j] >= lo && s[j] <= hi {
-                        s.swap(keep, j);
+                for j in 0..active {
+                    if slice[j] >= lo && slice[j] <= hi {
+                        slice.swap(keep, j);
                         keep += 1;
                     }
                 }
-                if keep == s.len() || keep == 0 {
+                if keep == 0 || keep == active {
                     break;
                 }
-                s = &mut s[..keep];
+                active = keep;
             }
-            mean(s)
+            mean(&v[..active])
         }
     }
 }
 
-/// Combine all frames into one. Frames must have `w*h*3` samples.
+/// Fast reducers avoid allocating and filling a scratch vector for every channel.
+/// This is the common path for Mean/Max/Min/Sum/Trails on large mobile stacks.
+#[inline]
+fn reduce_streaming(frames: &[Packed], i: usize, mode: Mode, decay: f32) -> f32 {
+    let mut count = 0usize;
+    let mut acc = match mode {
+        Mode::Max => f32::NEG_INFINITY,
+        Mode::Min => f32::INFINITY,
+        _ => 0.0,
+    };
+    for frame in frames {
+        let sample = frame.0[i];
+        if sample == INVALID {
+            continue;
+        }
+        let x = decode(sample);
+        match mode {
+            Mode::Mean | Mode::Sum => acc += x,
+            Mode::Max => acc = acc.max(x),
+            Mode::Min => acc = acc.min(x),
+            Mode::Trails => {
+                acc = if count == 0 { x } else { (acc * decay).max(x) };
+            }
+            _ => unreachable!("mode is not streaming"),
+        }
+        count += 1;
+    }
+    if count == 0 {
+        0.0
+    } else if mode == Mode::Mean {
+        acc / count as f32
+    } else {
+        acc
+    }
+}
+
+/// Combine frames into one. Parallelized by output sample; fast modes stream
+/// through packed frames without per-sample heap allocation.
 pub fn stack(
     frames: &[Packed],
     w: usize,
@@ -183,28 +204,42 @@ pub fn stack(
     if frames.is_empty() {
         bail!("tidak ada frame untuk ditumpuk");
     }
-    let len = w * h * 3;
+    let len = w.checked_mul(h).and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| anyhow::anyhow!("dimensi gambar terlalu besar"))?;
     if frames.iter().any(|f| f.0.len() != len) {
         bail!("ukuran frame tidak konsisten");
     }
-    let n = frames.len();
+
     let mut out = Frame::new(w, h);
-    out.data.par_iter_mut().enumerate().for_each_init(
-        || Vec::with_capacity(n),
-        |scratch, (i, o)| {
-            if i % 65536 == 0 && cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            scratch.clear();
-            for f in frames {
-                let u = f.0[i];
-                if u != INVALID {
-                    scratch.push(decode(u));
+    match p.mode {
+        Mode::Mean | Mode::Max | Mode::Min | Mode::Sum | Mode::Trails => {
+            out.data.par_iter_mut().enumerate().for_each(|(i, dst)| {
+                if i % 4096 == 0 && cancel.load(Ordering::Relaxed) {
+                    return;
                 }
-            }
-            *o = reduce(p, scratch);
-        },
-    );
+                *dst = reduce_streaming(frames, i, p.mode, p.decay);
+            });
+        }
+        Mode::Median | Mode::Sigma | Mode::Minmax => {
+            let n = frames.len();
+            out.data.par_iter_mut().enumerate().for_each_init(
+                || Vec::with_capacity(n),
+                |scratch, (i, dst)| {
+                    if i % 4096 == 0 && cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    scratch.clear();
+                    for frame in frames {
+                        let sample = frame.0[i];
+                        if sample != INVALID {
+                            scratch.push(decode(sample));
+                        }
+                    }
+                    *dst = reduce(p, scratch);
+                },
+            );
+        }
+    }
     if cancel.load(Ordering::Relaxed) {
         bail!("dibatalkan");
     }
@@ -233,7 +268,6 @@ mod tests {
         let mut v = base.clone();
         assert!((reduce(&params(Mode::Sum), &mut v) - 1.9).abs() < 1e-5);
         let mut v = base.clone();
-        // trim 1 each side -> mean(0.2,0.3,0.4) = 0.3
         assert!((reduce(&params(Mode::Minmax), &mut v) - 0.3).abs() < 1e-5);
     }
 
@@ -243,8 +277,7 @@ mod tests {
         v.push(5.0);
         let mut p = params(Mode::Sigma);
         p.kappa_high = 2.0;
-        let r = reduce(&p, &mut v);
-        assert!((r - 0.5).abs() < 1e-4, "got {r}");
+        assert!((reduce(&p, &mut v) - 0.5).abs() < 1e-4);
     }
 
     #[test]
@@ -258,9 +291,28 @@ mod tests {
     #[test]
     fn pack_roundtrip() {
         for &x in &[-0.05f32, 0.0, 0.5, 1.0, 1.4] {
-            let d = decode(encode(x));
-            assert!((d - x).abs() < 1e-4);
+            assert!((decode(encode(x)) - x).abs() < 1e-4);
         }
         assert_eq!(encode(f32::NAN), INVALID);
+    }
+
+    #[test]
+    fn streaming_modes_match_reference() {
+        let values = [0.1f32, 0.2, 0.3, 0.4];
+        let frames: Vec<Packed> = values.iter().map(|&v| Packed(vec![encode(v)])).collect();
+        for mode in [Mode::Mean, Mode::Max, Mode::Min, Mode::Sum, Mode::Trails] {
+            let p = params(mode);
+            let got = reduce_streaming(&frames, 0, mode, p.decay);
+            let mut reference = values.to_vec();
+            let expected = reduce(&p, &mut reference);
+            assert!((got - expected).abs() < 1e-4, "{mode:?}: {got} != {expected}");
+        }
+    }
+
+    #[test]
+    fn invalid_samples_are_ignored() {
+        let frames = vec![Packed(vec![INVALID]), Packed(vec![encode(0.4)])];
+        let got = reduce_streaming(&frames, 0, Mode::Mean, 0.9);
+        assert!((got - 0.4).abs() < 1e-4);
     }
 }
