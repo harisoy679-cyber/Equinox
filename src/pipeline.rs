@@ -58,6 +58,23 @@ impl Default for Settings {
 pub enum Event {
     Log(String),
     Progress { done: usize, total: usize },
+    Preview { frame: Frame, used: usize, any_raw: bool },
+}
+
+/// Build a low-resolution packed snapshot without cloning full-resolution frame buffers.
+fn preview_pack(frame: &Packed, w: usize, h: usize, factor: usize) -> Packed {
+    let nw = (w / factor).max(1);
+    let nh = (h / factor).max(1);
+    let mut data = Vec::with_capacity(nw * nh * 3);
+    for y in 0..nh {
+        let sy = (y * factor + factor / 2).min(h - 1);
+        for x in 0..nw {
+            let sx = (x * factor + factor / 2).min(w - 1);
+            let i = (sy * w + sx) * 3;
+            data.extend_from_slice(&frame.0[i..i + 3]);
+        }
+    }
+    Packed(data)
 }
 
 pub struct Outcome {
@@ -195,6 +212,9 @@ fn run_inner(
     let mut ref_opt = Some(ref_frame);
     let mut packed: Vec<Option<Packed>> = (0..n).map(|_| None).collect();
     let mut skipped = 0usize;
+    let preview_factor = w.max(h).div_ceil(800).max(1);
+    let preview_interval = (n / 20).max(1);
+    let mut processed = 0usize;
     for (i, path) in lights.iter().enumerate() {
         let frame_started = Instant::now();
         check(cancel)?;
@@ -202,6 +222,13 @@ fn run_inner(
             let f = ref_opt.take().unwrap();
             packed[i] = Some(Packed::from_frame(&f));
             step(format!("Light {}/{}: {} (referensi, decode {:.0} ms)", i + 1, n, path.display(), ref_decode_ms));
+            processed += 1;
+            if processed % preview_interval == 0 || processed == n {
+                let refs: Vec<Packed> = packed.iter().flatten().map(|f| preview_pack(f, w, h, preview_factor)).collect();
+                let borrowed: Vec<&Packed> = refs.iter().collect();
+                let preview = stack::stack(&borrowed, (w / preview_factor).max(1), (h / preview_factor).max(1), &s.stack, cancel)?;
+                report(Event::Preview { frame: preview, used: borrowed.len(), any_raw });
+            }
             continue;
         }
         let mut f = io::load(path, s.use_wb)?.downscale(scale);
@@ -237,6 +264,15 @@ fn run_inner(
                 msg.push_str(" -> DILEWATI (alignment tidak yakin)");
                 skipped += 1;
                 step(msg);
+                processed += 1;
+                if processed % preview_interval == 0 || processed == n {
+                    let refs: Vec<Packed> = packed.iter().flatten().map(|f| preview_pack(f, w, h, preview_factor)).collect();
+                    let borrowed: Vec<&Packed> = refs.iter().collect();
+                    if !borrowed.is_empty() {
+                        let preview = stack::stack(&borrowed, (w / preview_factor).max(1), (h / preview_factor).max(1), &s.stack, cancel)?;
+                        report(Event::Preview { frame: preview, used: borrowed.len(), any_raw });
+                    }
+                }
                 continue;
             }
             f = warp(&f, &r.transform);
@@ -244,13 +280,23 @@ fn run_inner(
         packed[i] = Some(Packed::from_frame(&f));
         msg.push_str(&format!(" | total {:.0} ms", frame_started.elapsed().as_secs_f64() * 1000.0));
         step(msg);
+        processed += 1;
+        if processed % preview_interval == 0 || processed == n {
+            let refs: Vec<Packed> = packed.iter().flatten().map(|f| preview_pack(f, w, h, preview_factor)).collect();
+            let borrowed: Vec<&Packed> = refs.iter().collect();
+            if !borrowed.is_empty() {
+                let preview = stack::stack(&borrowed, (w / preview_factor).max(1), (h / preview_factor).max(1), &s.stack, cancel)?;
+                report(Event::Preview { frame: preview, used: borrowed.len(), any_raw });
+            }
+        }
     }
     report(Event::Log(format!("Waktu pemrosesan seluruh light: {:.2} s ({:.0} ms/frame rata-rata, termasuk decode/alignment/packing)", lights_started.elapsed().as_secs_f64(), lights_started.elapsed().as_secs_f64() * 1000.0 / n as f64)));
     let frames: Vec<Packed> = packed.into_iter().flatten().collect();
+    let borrowed: Vec<&Packed> = frames.iter().collect();
     let used = frames.len();
     report(Event::Log(format!("Menumpuk {} frame ({:?})...", used, s.stack.mode)));
     let stack_started = Instant::now();
-    let frame = stack::stack(&frames, w, h, &s.stack, cancel)?;
+    let frame = stack::stack(&borrowed, w, h, &s.stack, cancel)?;
     report(Event::Log(format!("Waktu integrasi: {:.2} s", stack_started.elapsed().as_secs_f64())));
     report(Event::Log(format!("Waktu pipeline (tanpa encoding/penyimpanan): {:.2} s", pipeline_started.elapsed().as_secs_f64())));
     step("Selesai menumpuk".into());
