@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 
 #[derive(Parser)]
 #[command(
-    name = "framestack",
+    name = "equinox",
     version,
     about = "Tumpuk banyak foto: alignment otomatis, RAW, dark/flat/bias, berbagai mode blending",
     long_about = None
