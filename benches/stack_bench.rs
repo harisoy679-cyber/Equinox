@@ -26,7 +26,7 @@ fn main() {
         // Warm-up
         let _ = stack::stack(&borrowed, w, h, &params, &cancel).expect("warm-up failed");
         let start = Instant::now();
-        let out = stack::stack(&frames, w, h, &params, &cancel).expect("benchmark failed");
+        let out = stack::stack(&borrowed, w, h, &params, &cancel).expect("benchmark failed");
         let elapsed = start.elapsed();
         let megapixels = (w * h) as f64 / 1_000_000.0;
         let throughput = megapixels / elapsed.as_secs_f64();
