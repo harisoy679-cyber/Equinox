@@ -354,6 +354,7 @@ impl App {
                 ctx2.request_repaint();
             };
             let result = (|| -> anyhow::Result<Msg> {
+                let end_to_end_started = std::time::Instant::now();
                 let out = pipeline::run(&settings, &cancel, &report)?;
                 let disp = to_display(&out.frame, &settings.output, out.any_raw);
                 let mut info = format!("{} frame dipakai, {} dilewati", out.used, out.skipped);
@@ -364,6 +365,7 @@ impl App {
                     io::save(&out_path, &disp, settings.output.bits)?;
                     info.push_str(&format!(" → satu hasil disimpan: {}", out_path.display()));
                 }
+                info.push_str(&format!(" | waktu keseluruhan {:.2} s ({:.0} ms/frame)", end_to_end_started.elapsed().as_secs_f64(), end_to_end_started.elapsed().as_secs_f64() * 1000.0 / out.used.max(1) as f64));
                 let f = disp.w.max(disp.h).div_ceil(1600).max(1);
                 let small = disp.downscale(f);
                 Ok(Msg::Done { rgb: io::to_rgb8(&small.data), w: small.w, h: small.h, info })
