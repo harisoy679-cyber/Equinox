@@ -58,7 +58,7 @@ impl Default for Settings {
 pub enum Event {
     Log(String),
     Progress { done: usize, total: usize },
-    Preview { frame: Frame, used: usize, any_raw: bool },
+    Preview { frame: Frame, used: usize, sampled: usize, any_raw: bool },
 }
 
 /// Build a low-resolution packed snapshot without cloning full-resolution frame buffers.
@@ -75,6 +75,26 @@ fn preview_pack(frame: &Packed, w: usize, h: usize, factor: usize) -> Packed {
         }
     }
     Packed(data)
+}
+
+/// Stack a representative sample of the accepted frames for a cheap live preview.
+/// The full-resolution originals remain untouched; at most 16 small buffers are created.
+fn emit_preview(
+    packed: &[Option<Packed>], w: usize, h: usize, factor: usize,
+    params: &StackParams, cancel: &AtomicBool, any_raw: bool,
+    report: &(dyn Fn(Event) + Sync),
+) -> Result<()> {
+    let all: Vec<&Packed> = packed.iter().flatten().collect();
+    if all.is_empty() { return Ok(()); }
+    let sampled = all.len().min(16);
+    let preview_frames: Vec<Packed> = (0..sampled).map(|i| {
+        let index = if sampled == 1 { 0 } else { i * (all.len() - 1) / (sampled - 1) };
+        preview_pack(all[index], w, h, factor)
+    }).collect();
+    let borrowed: Vec<&Packed> = preview_frames.iter().collect();
+    let frame = stack::stack(&borrowed, (w / factor).max(1), (h / factor).max(1), params, cancel)?;
+    report(Event::Preview { frame, used: all.len(), sampled, any_raw });
+    Ok(())
 }
 
 pub struct Outcome {
@@ -212,8 +232,8 @@ fn run_inner(
     let mut ref_opt = Some(ref_frame);
     let mut packed: Vec<Option<Packed>> = (0..n).map(|_| None).collect();
     let mut skipped = 0usize;
-    let preview_factor = w.max(h).div_ceil(800).max(1);
-    let preview_interval = (n / 20).max(1);
+    let preview_factor = w.max(h).div_ceil(480).max(1);
+    let preview_interval = (n / 20).max(2).min(n);
     let mut processed = 0usize;
     for (i, path) in lights.iter().enumerate() {
         let frame_started = Instant::now();
@@ -224,10 +244,7 @@ fn run_inner(
             step(format!("Light {}/{}: {} (referensi, decode {:.0} ms)", i + 1, n, path.display(), ref_decode_ms));
             processed += 1;
             if processed % preview_interval == 0 || processed == n {
-                let refs: Vec<Packed> = packed.iter().flatten().map(|f| preview_pack(f, w, h, preview_factor)).collect();
-                let borrowed: Vec<&Packed> = refs.iter().collect();
-                let preview = stack::stack(&borrowed, (w / preview_factor).max(1), (h / preview_factor).max(1), &s.stack, cancel)?;
-                report(Event::Preview { frame: preview, used: borrowed.len(), any_raw });
+                emit_preview(&packed, w, h, preview_factor, &s.stack, cancel, any_raw, report)?;
             }
             continue;
         }
@@ -266,12 +283,7 @@ fn run_inner(
                 step(msg);
                 processed += 1;
                 if processed % preview_interval == 0 || processed == n {
-                    let refs: Vec<Packed> = packed.iter().flatten().map(|f| preview_pack(f, w, h, preview_factor)).collect();
-                    let borrowed: Vec<&Packed> = refs.iter().collect();
-                    if !borrowed.is_empty() {
-                        let preview = stack::stack(&borrowed, (w / preview_factor).max(1), (h / preview_factor).max(1), &s.stack, cancel)?;
-                        report(Event::Preview { frame: preview, used: borrowed.len(), any_raw });
-                    }
+                    emit_preview(&packed, w, h, preview_factor, &s.stack, cancel, any_raw, report)?;
                 }
                 continue;
             }
