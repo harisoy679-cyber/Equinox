@@ -212,20 +212,72 @@ pub fn stack(
 
     let mut out = Frame::new(w, h);
     match p.mode {
+        // Process contiguous output tiles. The previous pixel-major loop jumped
+        // between every frame for each sample; this frame-major tile loop reads
+        // contiguous memory and improves cache locality on mobile CPUs.
         Mode::Mean | Mode::Max | Mode::Min | Mode::Sum | Mode::Trails => {
-            out.data.par_iter_mut().enumerate().for_each(|(i, dst)| {
-                if i % 4096 == 0 && cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                *dst = reduce_streaming(frames, i, p.mode, p.decay);
-            });
+            const TILE: usize = 4096;
+            out.data.par_chunks_mut(TILE).enumerate().for_each_init(
+                || (vec![0.0f32; TILE], vec![0u32; TILE]),
+                |(acc, count), (tile_index, dst)| {
+                    let base = tile_index * TILE;
+                    let size = dst.len();
+                    let initial = match p.mode {
+                        Mode::Max => f32::NEG_INFINITY,
+                        Mode::Min => f32::INFINITY,
+                        _ => 0.0,
+                    };
+                    acc[..size].fill(initial);
+                    count[..size].fill(0);
+
+                    for frame in frames {
+                        if cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let src = &frame.0[base..base + size];
+                        for j in 0..size {
+                            let sample = src[j];
+                            if sample == INVALID {
+                                continue;
+                            }
+                            let x = decode(sample);
+                            match p.mode {
+                                Mode::Mean | Mode::Sum => acc[j] += x,
+                                Mode::Max => acc[j] = acc[j].max(x),
+                                Mode::Min => acc[j] = acc[j].min(x),
+                                Mode::Trails => {
+                                    acc[j] = if count[j] == 0 {
+                                        x
+                                    } else {
+                                        (acc[j] * p.decay).max(x)
+                                    };
+                                }
+                                _ => unreachable!("mode is not streaming"),
+                            }
+                            count[j] += 1;
+                        }
+                    }
+
+                    for j in 0..size {
+                        dst[j] = if count[j] == 0 {
+                            0.0
+                        } else if p.mode == Mode::Mean {
+                            acc[j] / count[j] as f32
+                        } else {
+                            acc[j]
+                        };
+                    }
+                },
+            );
         }
+        // Robust rejection modes need per-sample scratch values, reused by
+        // Rayon workers to avoid a heap allocation for every output channel.
         Mode::Median | Mode::Sigma | Mode::Minmax => {
             let n = frames.len();
             out.data.par_iter_mut().enumerate().for_each_init(
                 || Vec::with_capacity(n),
                 |scratch, (i, dst)| {
-                    if i % 4096 == 0 && cancel.load(Ordering::Relaxed) {
+                    if cancel.load(Ordering::Relaxed) {
                         return;
                     }
                     scratch.clear();
