@@ -1,4 +1,4 @@
-name: Build FrameStack Android APK
+name: Build Equinox Android APK
 
 on:
   workflow_dispatch:
@@ -46,8 +46,8 @@ jobs:
         run: cargo apk build --lib
       - uses: actions/upload-artifact@v4
         with:
-          name: FrameStack-Android-APK
-          path: target/debug/apk/framestack.apk
+          name: Equinox-Android-APK
+          path: target/debug/apk/equinox.apk
           if-no-files-found: error
           retention-days: 14
 
