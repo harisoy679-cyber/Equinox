@@ -5,8 +5,8 @@ use crate::io;
 use crate::output::{to_display, OutputParams};
 use crate::pipeline::{self, Event, Settings};
 use crate::stack::{Mode, StackParams};
+use crate::theme;
 
-mod theme;
 use eframe::egui;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
