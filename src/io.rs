@@ -278,7 +278,8 @@ pub fn save(path: &Path, frame: &Frame, bits: u8) -> Result<()> {
     // never a second copy or a partially-written output.
     let id = SAVE_ID.fetch_add(1, Ordering::Relaxed);
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let temp = parent.join(format!(".framestack-{}-{id}.tmp", std::process::id()));
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png");
+    let temp = parent.join(format!(".framestack-{}-{id}.{ext}", std::process::id()));
 
     let write_result = (|| -> Result<()> {
         let (w, h) = (frame.w as u32, frame.h as u32);
@@ -298,8 +299,17 @@ pub fn save(path: &Path, frame: &Frame, bits: u8) -> Result<()> {
             img.save_with_format(&temp, image_format(format))
                 .with_context(|| format!("gagal menulis hasil sementara untuk {}", path.display()))?;
         }
-        std::fs::rename(&temp, path)
-            .with_context(|| format!("gagal mengganti file output {}", path.display()))?;
+        // Retry replacement for Android emulated storage when rename cannot overwrite.
+        if let Err(first_error) = std::fs::rename(&temp, path) {
+            if path.exists() {
+                std::fs::remove_file(path)
+                    .with_context(|| format!("gagal menghapus hasil lama {} setelah rename gagal ({first_error})", path.display()))?;
+                std::fs::rename(&temp, path)
+                    .with_context(|| format!("gagal memindahkan hasil baru ke {} setelah menghapus hasil lama", path.display()))?;
+            } else {
+                return Err(first_error).with_context(|| format!("gagal menyimpan hasil ke {}", path.display()));
+            }
+        }
         Ok(())
     })();
 
