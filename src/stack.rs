@@ -276,24 +276,30 @@ pub fn stack(
                 },
             );
         }
-        // Robust rejection modes need per-sample scratch values, reused by
-        // Rayon workers to avoid a heap allocation for every output channel.
         Mode::Median | Mode::Sigma | Mode::Minmax => {
+            const TILE: usize = 1024;
             let n = frames.len();
-            out.data.par_iter_mut().enumerate().for_each_init(
-                || (Vec::with_capacity(n), Vec::with_capacity(n)),
-                |(scratch, deviations), (i, dst)| {
+            out.data.par_chunks_mut(TILE).enumerate().for_each_init(
+                || (vec![0.0f32; TILE * n], vec![0usize; TILE], Vec::with_capacity(n), Vec::with_capacity(n)),
+                |(buf, count, scratch, deviations), (t, dst)| {
                     if cancel.load(Ordering::Relaxed) {
                         return;
                     }
-                    scratch.clear();
+                    let base = t * TILE;
+                    count.fill(0);
                     for frame in frames {
-                        let sample = frame.0[i];
-                        if sample != INVALID {
-                            scratch.push(decode(sample));
+                        for (j, &s) in frame.0[base..base + dst.len()].iter().enumerate() {
+                            if s != INVALID {
+                                buf[j * n + count[j]] = decode(s);
+                                count[j] += 1;
+                            }
                         }
                     }
-                    *dst = reduce(p, scratch, deviations);
+                    for (j, d) in dst.iter_mut().enumerate() {
+                        scratch.clear();
+                        scratch.extend_from_slice(&buf[j * n..j * n + count[j]]);
+                        *d = reduce(p, scratch, deviations);
+                    }
                 },
             );
         }
