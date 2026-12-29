@@ -4,6 +4,7 @@ pub mod align;
 pub mod calibrate;
 pub mod frame;
 pub mod io;
+pub mod mask;
 pub mod output;
 pub mod pipeline;
 pub mod stack;
