@@ -17,6 +17,7 @@ use std::sync::Arc;
 enum Msg {
     Log(String),
     Progress(usize, usize),
+    Preview { rgb: Vec<u8>, w: usize, h: usize, used: usize },
     Done { rgb: Vec<u8>, w: usize, h: usize, info: String },
     Failed(String),
 }
@@ -346,11 +347,18 @@ impl App {
         std::thread::spawn(move || {
             let tx2 = tx.clone();
             let ctx2 = ctx.clone();
+            let preview_output = settings.output.clone();
             let report = move |e: Event| {
-                let _ = match e {
-                    Event::Log(m) => tx2.send(Msg::Log(m)),
-                    Event::Progress { done, total } => tx2.send(Msg::Progress(done, total)),
-                };
+                match e {
+                    Event::Log(m) => { let _ = tx2.send(Msg::Log(m)); }
+                    Event::Progress { done, total } => { let _ = tx2.send(Msg::Progress(done, total)); }
+                    Event::Preview { frame, used, any_raw } => {
+                        let display = to_display(&frame, &preview_output, any_raw);
+                        let _ = tx2.send(Msg::Preview {
+                            rgb: io::to_rgb8(&display.data), w: display.w, h: display.h, used
+                        });
+                    }
+                }
                 ctx2.request_repaint();
             };
             let result = (|| -> anyhow::Result<Msg> {
@@ -385,6 +393,12 @@ impl App {
                 match m {
                     Msg::Log(s) => self.log.push(s),
                     Msg::Progress(d, t) => self.progress = (d, t),
+                    Msg::Preview { rgb, w, h, used } => {
+                        let img = egui::ColorImage::from_rgb([w, h], &rgb);
+                        self.texture = Some(ctx.load_texture("result", img, egui::TextureOptions::LINEAR));
+                        self.status = format!("Stacking berlangsung · preview {} frame", used);
+                        self.tab = Tab::Result;
+                    }
                     Msg::Done { rgb, w, h, info } => {
                         let img = egui::ColorImage::from_rgb([w, h], &rgb);
                         self.texture = Some(ctx.load_texture("result", img, egui::TextureOptions::LINEAR));
