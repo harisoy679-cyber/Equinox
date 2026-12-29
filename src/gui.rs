@@ -17,7 +17,7 @@ use std::sync::Arc;
 enum Msg {
     Log(String),
     Progress(usize, usize),
-    Preview { rgb: Vec<u8>, w: usize, h: usize, used: usize },
+    Preview { rgb: Vec<u8>, w: usize, h: usize, used: usize, sampled: usize },
     Done { rgb: Vec<u8>, w: usize, h: usize, info: String },
     Failed(String),
 }
@@ -355,7 +355,7 @@ impl App {
                     Event::Preview { frame, used, sampled, any_raw } => {
                         let display = to_display(&frame, &preview_output, any_raw);
                         let _ = tx2.send(Msg::Preview {
-                            rgb: io::to_rgb8(&display.data), w: display.w, h: display.h, used
+                            rgb: io::to_rgb8(&display.data), w: display.w, h: display.h, used, sampled
                         });
                     }
                 }
@@ -393,7 +393,7 @@ impl App {
                 match m {
                     Msg::Log(s) => self.log.push(s),
                     Msg::Progress(d, t) => self.progress = (d, t),
-                    Msg::Preview { rgb, w, h, used } => {
+                    Msg::Preview { rgb, w, h, used, sampled } => {
                         let img = egui::ColorImage::from_rgb([w, h], &rgb);
                         self.texture = Some(ctx.load_texture("result", img, egui::TextureOptions::LINEAR));
                         self.status = format!("Stacking berlangsung · {} frame diproses · {} sampel preview", used, sampled);
