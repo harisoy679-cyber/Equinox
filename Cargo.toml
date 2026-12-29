@@ -50,7 +50,7 @@ codegen-units = 1
 # ---- Android packaging (cargo-apk): cargo apk build --release --lib
 [package.metadata.android]
 package = "com.framestack.app"
-apk_name = "framestack"
+apk_name = "equinox"
 build_targets = ["aarch64-linux-android"]
 resources = "res"
 
@@ -59,7 +59,7 @@ min_sdk_version = 26
 target_sdk_version = 34
 
 [package.metadata.android.application]
-label = "FrameStack"
+label = "Equinox"
 icon = "@drawable/ic_launcher"
 
 [package.metadata.android.application.activity]
@@ -75,5 +75,3 @@ name = "android.permission.READ_MEDIA_IMAGES"
 [[package.metadata.android.uses_permission]]
 name = "android.permission.READ_MEDIA_VISUAL_USER_SELECTED"
 
-[[package.metadata.android.uses_permission]]
-name = "android.permission.MANAGE_EXTERNAL_STORAGE"
