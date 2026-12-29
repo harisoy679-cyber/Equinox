@@ -475,12 +475,36 @@ impl App {
     }
 
     fn ui_inputs(&mut self, ui: &mut egui::Ui) {
-        self.ui_list(ui, Target::Lights);
-        ui.separator();
-        ui.strong("Kalibrasi (opsional)");
-        self.ui_list(ui, Target::Darks);
-        self.ui_list(ui, Target::Flats);
-        self.ui_list(ui, Target::Bias);
+        let total = self.lights.len();
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(23, 26, 41))
+            .corner_radius(egui::CornerRadius::same(16))
+            .inner_margin(14.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.heading("FrameStack");
+                ui.label(format!(
+                    "{} foto · {} dark · {} flat · {} bias",
+                    total,
+                    self.darks.len(),
+                    self.flats.len(),
+                    self.biases.len()
+                ));
+                self.ui_list(ui, Target::Lights);
+            });
+
+        ui.add_space(10.0);
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(23, 26, 41))
+            .corner_radius(egui::CornerRadius::same(16))
+            .inner_margin(14.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.strong("Kalibrasi (opsional)");
+                self.ui_list(ui, Target::Darks);
+                self.ui_list(ui, Target::Flats);
+                self.ui_list(ui, Target::Bias);
+            });
     }
 
     fn ui_settings(&mut self, ui: &mut egui::Ui) {
@@ -722,6 +746,19 @@ impl eframe::App for App {
         }
 
         let narrow = ctx.screen_rect().width() < 820.0;
+
+        // Reserve space for Android system bars so the dashboard and controls
+        // never sit underneath the status bar or the gesture/navigation area.
+        if cfg!(target_os = "android") {
+            egui::TopBottomPanel::top("safe_top")
+                .exact_height(40.0)
+                .show_separator_line(false)
+                .show(ctx, |_ui| {});
+            egui::TopBottomPanel::bottom("safe_bottom")
+                .exact_height(24.0)
+                .show_separator_line(false)
+                .show(ctx, |_ui| {});
+        }
 
         egui::TopBottomPanel::bottom("bottom").show(ctx, |ui| {
             ui.add_space(4.0);
