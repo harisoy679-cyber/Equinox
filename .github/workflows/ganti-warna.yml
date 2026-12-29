@@ -1,0 +1,30 @@
+name: Ganti Warna
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  warna:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ganti warna biru menjadi kuning hitam
+        run: |
+          find src -name '*.rs' ! -name theme.rs -exec sed -i \
+            -e 's/from_rgb(99, 102, 241)/from_rgb(209, 154, 28)/g' \
+            -e 's/from_rgb(23, 26, 41)/from_rgb(22, 22, 22)/g' \
+            -e '/Tambah foto/ s/Color32::WHITE/Color32::BLACK/' {} +
+      - name: Simpan perubahan
+        run: |
+          git diff --stat
+          if git diff --quiet; then
+            echo "Tidak ada warna yang cocok untuk diganti"
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Ganti warna ke kuning hitam"
+          git push
