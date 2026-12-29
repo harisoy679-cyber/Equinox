@@ -15,15 +15,15 @@ Equinox adalah aplikasi image stacker berbasis Rust untuk CLI, desktop GUI, dan 
 ## CLI
 
 ```
-framestack foto/ --dark darks/ --flat flats/ -a rotate -m sigma --stretch --bits 16 -o hasil.tif
-framestack foto/ --format tiff --bits 16 -o hasil
-framestack            # tanpa argumen: membuka GUI
+equinox foto/ --dark darks/ --flat flats/ -a rotate -m sigma --stretch --bits 16 -o hasil.tif
+equinox foto/ --format tiff --bits 16 -o hasil
+equinox              # tanpa argumen: membuka GUI
 ```
 
 ## Build desktop
 
 ```
-cargo build --release                                   # CLI + GUI + RAW
+cargo build --release                                   # CLI + GUI + RAW (binary: equinox)
 cargo build --release --no-default-features --features gui   # tanpa RAW (tanpa dependensi LGPL)
 ```
 
