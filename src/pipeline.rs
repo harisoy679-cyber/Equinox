@@ -74,11 +74,38 @@ struct Store {
 
 impl Store {
     fn new() -> Result<Store> {
-        let base = if cfg!(target_os = "android") {
-            PathBuf::from("/storage/emulated/0/Pictures/FrameStack")
-        } else {
-            std::env::temp_dir()
+        // Android's app-private cache is writable without broad storage access.
+        // The cache is temporary and is cleaned up when this Store is dropped.
+        #[cfg(target_os = "android")]
+        let base = {
+            use jni::objects::JObject;
+            let ctx = ndk_context::android_context();
+            let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }
+                .context("gagal mengakses Java VM Android")?;
+            let mut env = vm.attach_current_thread()
+                .context("gagal menghubungkan thread ke Java VM")?;
+            let activity = unsafe { JObject::from_raw(ctx.context().cast()) };
+            let cache = env.call_method(
+                &activity,
+                "getCacheDir",
+                "()Ljava/io/File;",
+                &[],
+            )?.l()?;
+            let path = env.call_method(
+                &cache,
+                "getAbsolutePath",
+                "()Ljava/lang/String;",
+                &[],
+            )?.l()?;
+            let path: jni::objects::JString = path.into();
+            let path: String = env.get_string(&path)
+                .context("gagal membaca lokasi cache aplikasi")?
+                .into();
+            PathBuf::from(path).join("equinox-stack")
         };
+        #[cfg(not(target_os = "android"))]
+        let base = std::env::temp_dir().join("equinox-stack");
+
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
