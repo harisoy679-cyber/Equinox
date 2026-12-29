@@ -14,6 +14,11 @@ crate-type = ["lib", "cdylib"]
 name = "framestack"
 path = "src/main.rs"
 
+[[bench]]
+name = "stack_bench"
+path = "benches/stack_bench.rs"
+harness = false
+
 [features]
 default = ["gui", "raw"]
 gui = ["dep:eframe"]
