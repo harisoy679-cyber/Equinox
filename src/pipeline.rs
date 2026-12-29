@@ -1,4 +1,5 @@
 //! End-to-end processing: load -> calibrate -> align -> stack.
+//! Aligned frames are kept on disk so full resolution fits on small phones.
 
 use crate::align::{warp, AlignMode, Aligner};
 use crate::calibrate::Calibration;
@@ -7,7 +8,8 @@ use crate::io;
 use crate::mask::{self, SkyOptions};
 use crate::output::OutputParams;
 use crate::stack::{self, Packed, StackParams};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -61,7 +63,73 @@ pub enum Event {
     Preview { frame: Frame, used: usize, sampled: usize, any_raw: bool },
 }
 
-/// Build a low-resolution packed snapshot without cloning full-resolution frame buffers.
+/// Temporary on-disk frames; removed when dropped.
+struct Store {
+    dir: PathBuf,
+    count: usize,
+}
+
+impl Store {
+    fn new() -> Result<Store> {
+        let base = if cfg!(target_os = "android") {
+            PathBuf::from("/storage/emulated/0/Pictures/FrameStack")
+        } else {
+            std::env::temp_dir()
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = base.join(format!(".tmp_{stamp}"));
+        std::fs::create_dir_all(&dir).context("tidak bisa membuat folder sementara")?;
+        Ok(Store { dir, count: 0 })
+    }
+
+    fn push(&mut self, frame: &Packed) -> Result<()> {
+        let bytes: Vec<u8> = frame.0.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(self.dir.join(self.count.to_string()), bytes)
+            .context("gagal menulis frame sementara (penyimpanan penuh?)")?;
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Stack in horizontal strips so only about 48 MB of frames is in RAM.
+    fn stack(&self, w: usize, h: usize, p: &StackParams, cancel: &AtomicBool) -> Result<Frame> {
+        if self.count == 0 {
+            bail!("tidak ada frame untuk ditumpuk");
+        }
+        let rows = (48 * 1024 * 1024 / (self.count * w * 6)).max(1);
+        let mut files = (0..self.count)
+            .map(|i| std::fs::File::open(self.dir.join(i.to_string())))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let mut out = Frame::new(w, h);
+        let mut y = 0;
+        while y < h {
+            check(cancel)?;
+            let part = rows.min(h - y);
+            let mut bytes = vec![0u8; part * w * 6];
+            let mut strips = Vec::with_capacity(self.count);
+            for file in files.iter_mut() {
+                file.read_exact(&mut bytes)?;
+                let data = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+                strips.push(Packed(data.collect()));
+            }
+            let borrowed: Vec<&Packed> = strips.iter().collect();
+            let done = stack::stack(&borrowed, w, part, p, cancel)?;
+            out.data[y * w * 3..(y + part) * w * 3].copy_from_slice(&done.data);
+            y += part;
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Small copy of a frame for the live preview.
 fn preview_pack(frame: &Packed, w: usize, h: usize, factor: usize) -> Packed {
     let (nw, nh) = ((w / factor).max(1), (h / factor).max(1));
     let mut data = Vec::with_capacity(nw * nh * 3);
@@ -83,26 +151,6 @@ fn preview_pack(frame: &Packed, w: usize, h: usize, factor: usize) -> Packed {
         }
     }
     Packed(data)
-}
-
-/// Stack a representative sample of the accepted frames for a cheap live preview.
-/// The full-resolution originals remain untouched; at most 16 small buffers are created.
-fn emit_preview(
-    packed: &[Option<Packed>], w: usize, h: usize, factor: usize,
-    params: &StackParams, cancel: &AtomicBool, any_raw: bool,
-    report: &(dyn Fn(Event) + Sync),
-) -> Result<()> {
-    let all: Vec<&Packed> = packed.iter().flatten().collect();
-    if all.is_empty() { return Ok(()); }
-    let sampled = all.len();
-    let preview_frames: Vec<Packed> = (0..sampled).map(|i| {
-        let index = if sampled == 1 { 0 } else { i * (all.len() - 1) / (sampled - 1) };
-        preview_pack(all[index], w, h, factor)
-    }).collect();
-    let borrowed: Vec<&Packed> = preview_frames.iter().collect();
-    let frame = stack::stack(&borrowed, (w / factor).max(1), (h / factor).max(1), params, cancel)?;
-    report(Event::Preview { frame, used: all.len(), sampled, any_raw });
-    Ok(())
 }
 
 pub struct Outcome {
@@ -150,7 +198,7 @@ fn run_inner(
     cancel: &AtomicBool,
     report: &(dyn Fn(Event) + Sync),
 ) -> Result<Outcome> {
-    let pipeline_started = Instant::now();
+    let started = Instant::now();
     let lights = io::expand_paths(&s.lights)?;
     let darks = io::expand_paths(&s.darks)?;
     let flats = io::expand_paths(&s.flats)?;
@@ -168,47 +216,27 @@ fn run_inner(
     };
     let any_raw = lights.iter().any(|p| io::is_raw(p));
 
-    // Reference frame (also decides the preview scale factor).
+    // Full resolution unless a preview was requested.
     let ref_idx = s.reference.min(n - 1);
-    let ref_started = Instant::now();
     let ref_raw = io::load(&lights[ref_idx], s.use_wb)?;
-    let ref_decode_ms = ref_started.elapsed().as_secs_f64() * 1000.0;
     let scale = match s.preview_max {
         Some(m) if m > 0 => ref_raw.w.max(ref_raw.h).div_ceil(m).max(1),
-        _ => {
-            // Keeping every aligned frame in memory is expensive: 16-bit RGB
-            // packed data costs about 6 bytes per pixel per light. On phones,
-            // cap that buffer so a large DNG set cannot exhaust Android RAM.
-            let budget: usize = if cfg!(target_os = "android") {
-                192 * 1024 * 1024
-            } else {
-                1024 * 1024 * 1024
-            };
-            let bytes = ref_raw.w.saturating_mul(ref_raw.h)
-                .saturating_mul(3).saturating_mul(2).saturating_mul(n);
-            if bytes > budget {
-                let ratio = (bytes as f64 / budget as f64).sqrt().ceil() as usize;
-                report(Event::Log(format!(
-                    "Pengaman memori aktif: resolusi kerja diturunkan 1/{} agar {} frame tidak memenuhi RAM.",
-                    ratio.max(1), n
-                )));
-                ratio.max(1)
-            } else {
-                1
-            }
-        }
+        _ => 1,
     };
     let mut ref_frame = ref_raw.downscale(scale);
     let (w, h) = ref_frame.dims();
     report(Event::Log(format!("Ukuran kerja: {}x{} (skala 1/{})", w, h, scale)));
+    report(Event::Log(format!(
+        "Butuh ruang kosong sementara sekitar {:.1} GB",
+        (w * h * 6 * n) as f64 / 1e9
+    )));
 
     // Calibration frames.
     let load_set = |paths: &[PathBuf], label: &str| -> Result<Vec<Frame>> {
         let mut v = Vec::with_capacity(paths.len());
         for (i, p) in paths.iter().enumerate() {
             check(cancel)?;
-            let f = io::load(p, s.use_wb)?.downscale(scale);
-            v.push(f);
+            v.push(io::load(p, s.use_wb)?.downscale(scale));
             step(format!("{} {}/{}: {}", label, i + 1, paths.len(), p.display()));
         }
         Ok(v)
@@ -232,88 +260,69 @@ fn run_inner(
         None
     };
 
-    let mem_mb = (w * h * 3 * 2 * n) as f64 / 1e6;
-    report(Event::Log(format!("Perkiraan memori frame: {:.0} MB", mem_mb)));
-
-    // Process lights. Timings include decode, calibration, alignment, warp and packing.
-    let lights_started = Instant::now();
+    let mut store = Store::new()?;
+    let mut previews: Vec<Packed> = Vec::with_capacity(n);
+    let factor = w.max(h).div_ceil(480).max(1);
     let mut ref_opt = Some(ref_frame);
-    let mut packed: Vec<Option<Packed>> = (0..n).map(|_| None).collect();
     let mut skipped = 0usize;
-    let preview_factor = w.max(h).div_ceil(480).max(1);
-    let preview_interval = 1;
-    let mut processed = 0usize;
     for (i, path) in lights.iter().enumerate() {
         let frame_started = Instant::now();
         check(cancel)?;
-        if i == ref_idx {
-            let f = ref_opt.take().unwrap();
-            packed[i] = Some(Packed::from_frame(&f));
-            step(format!("Light {}/{}: {} (referensi, decode {:.0} ms)", i + 1, n, path.display(), ref_decode_ms));
-            processed += 1;
-            if processed % preview_interval == 0 || processed == n {
-                emit_preview(&packed, w, h, preview_factor, &s.stack, cancel, any_raw, report)?;
-            }
-            continue;
-        }
-        let mut f = io::load(path, s.use_wb)?.downscale(scale);
-        if f.dims() != (w, h) {
-            if s.resize {
-                f = f.resize(w, h);
-            } else {
-                bail!(
-                    "{} berukuran {}x{}, seharusnya {}x{} (gunakan opsi resize)",
-                    path.display(),
-                    f.w,
-                    f.h,
-                    w,
-                    h
-                );
-            }
-        }
-        cal.apply(&mut f);
         let mut msg = format!("Light {}/{}: {}", i + 1, n, path.display());
-        if let Some(al) = &aligner {
-            let r = match &sky {
-                Some(m) => al.estimate(&mask::sky_only(&f, m)),
-                None => al.estimate(&f),
-            };
-            msg.push_str(&format!(
-                " | dx={:.2} dy={:.2} rot={:.3}° conf={:.3}",
-                r.transform.dx,
-                r.transform.dy,
-                r.transform.theta.to_degrees(),
-                r.confidence
-            ));
-            if r.confidence < s.min_confidence {
-                msg.push_str(" -> DILEWATI (alignment tidak yakin)");
-                skipped += 1;
-                step(msg);
-                processed += 1;
-                if processed % preview_interval == 0 || processed == n {
-                    emit_preview(&packed, w, h, preview_factor, &s.stack, cancel, any_raw, report)?;
+        let frame = if i == ref_idx {
+            msg.push_str(" (referensi)");
+            ref_opt.take().context("frame referensi hilang")?
+        } else {
+            let mut f = io::load(path, s.use_wb)?.downscale(scale);
+            if f.dims() != (w, h) {
+                if !s.resize {
+                    bail!(
+                        "{} berukuran {}x{}, seharusnya {}x{} (gunakan opsi resize)",
+                        path.display(), f.w, f.h, w, h
+                    );
                 }
-                continue;
+                f = f.resize(w, h);
             }
-            f = warp(&f, &r.transform);
-        }
-        packed[i] = Some(Packed::from_frame(&f));
+            cal.apply(&mut f);
+            if let Some(al) = &aligner {
+                let r = match &sky {
+                    Some(m) => al.estimate(&mask::sky_only(&f, m)),
+                    None => al.estimate(&f),
+                };
+                msg.push_str(&format!(
+                    " | dx={:.2} dy={:.2} rot={:.3}° conf={:.3}",
+                    r.transform.dx,
+                    r.transform.dy,
+                    r.transform.theta.to_degrees(),
+                    r.confidence
+                ));
+                if r.confidence < s.min_confidence {
+                    msg.push_str(" -> DILEWATI (alignment tidak yakin)");
+                    skipped += 1;
+                    step(msg);
+                    continue;
+                }
+                f = warp(&f, &r.transform);
+            }
+            f
+        };
+        let packed = Packed::from_frame(&frame);
+        drop(frame);
+        store.push(&packed)?;
+        previews.push(preview_pack(&packed, w, h, factor));
+        drop(packed);
         msg.push_str(&format!(" | total {:.0} ms", frame_started.elapsed().as_secs_f64() * 1000.0));
         step(msg);
-        processed += 1;
-        if processed % preview_interval == 0 || processed == n {
-            emit_preview(&packed, w, h, preview_factor, &s.stack, cancel, any_raw, report)?;
-        }
+
+        let small: Vec<&Packed> = previews.iter().collect();
+        let preview = stack::stack(&small, (w / factor).max(1), (h / factor).max(1), &s.stack, cancel)?;
+        report(Event::Preview { frame: preview, used: small.len(), sampled: small.len(), any_raw });
     }
-    report(Event::Log(format!("Waktu pemrosesan seluruh light: {:.2} s ({:.0} ms/frame rata-rata, termasuk decode/alignment/packing)", lights_started.elapsed().as_secs_f64(), lights_started.elapsed().as_secs_f64() * 1000.0 / n as f64)));
-    let frames: Vec<Packed> = packed.into_iter().flatten().collect();
-    let borrowed: Vec<&Packed> = frames.iter().collect();
-    let used = frames.len();
-    report(Event::Log(format!("Menumpuk {} frame ({:?})...", used, s.stack.mode)));
-    let stack_started = Instant::now();
-    let frame = stack::stack(&borrowed, w, h, &s.stack, cancel)?;
-    report(Event::Log(format!("Waktu integrasi: {:.2} s", stack_started.elapsed().as_secs_f64())));
-    report(Event::Log(format!("Waktu pipeline (tanpa encoding/penyimpanan): {:.2} s", pipeline_started.elapsed().as_secs_f64())));
+
+    let used = store.count;
+    report(Event::Log(format!("Menumpuk {} frame ({:?}) resolusi {}x{}...", used, s.stack.mode, w, h)));
+    let frame = store.stack(w, h, &s.stack, cancel)?;
+    report(Event::Log(format!("Waktu pipeline: {:.2} s", started.elapsed().as_secs_f64())));
     step("Selesai menumpuk".into());
     Ok(Outcome { frame, used, skipped, any_raw })
 }
