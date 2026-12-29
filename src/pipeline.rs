@@ -14,6 +14,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
+#[path = "stars.rs"]
+mod stars;
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub lights: Vec<PathBuf>,
@@ -260,6 +263,14 @@ fn run_inner(
         None
     };
 
+    let ref_bg = stars::background(&ref_frame);
+    let ref_stars = match &sky {
+        _ if aligner.is_none() => Vec::new(),
+        Some(m) => stars::detect(&mask::sky_only(&ref_frame, m).luma(), w, h),
+        None => stars::detect(&ref_frame.luma(), w, h),
+    };
+    report(Event::Log(format!("Bintang pada referensi: {}", ref_stars.len())));
+
     let mut store = Store::new()?;
     let mut previews: Vec<Packed> = Vec::with_capacity(n);
     let factor = w.max(h).div_ceil(480).max(1);
@@ -285,25 +296,39 @@ fn run_inner(
             }
             cal.apply(&mut f);
             if let Some(al) = &aligner {
-                let r = match &sky {
-                    Some(m) => al.estimate(&mask::sky_only(&f, m)),
-                    None => al.estimate(&f),
+                let seen = sky.as_ref().map(|m| mask::sky_only(&f, m));
+                let view = seen.as_ref().unwrap_or(&f);
+                let found = stars::register(
+                    &ref_stars,
+                    &stars::detect(&view.luma(), w, h),
+                    w,
+                    h,
+                    s.align == AlignMode::Rotate,
+                    s.max_rotation.to_radians(),
+                );
+                let transform = if let Some((t, matched)) = found {
+                    msg.push_str(&format!(" | {matched} bintang cocok"));
+                    t
+                } else {
+                    let r = al.estimate(view);
+                    msg.push_str(&format!(" | cadangan, conf={:.3}", r.confidence));
+                    if r.confidence < s.min_confidence {
+                        msg.push_str(" -> DILEWATI (alignment tidak yakin)");
+                        skipped += 1;
+                        step(msg);
+                        continue;
+                    }
+                    r.transform
                 };
                 msg.push_str(&format!(
-                    " | dx={:.2} dy={:.2} rot={:.3}° conf={:.3}",
-                    r.transform.dx,
-                    r.transform.dy,
-                    r.transform.theta.to_degrees(),
-                    r.confidence
+                    " | dx={:.2} dy={:.2} rot={:.3}°",
+                    transform.dx,
+                    transform.dy,
+                    transform.theta.to_degrees()
                 ));
-                if r.confidence < s.min_confidence {
-                    msg.push_str(" -> DILEWATI (alignment tidak yakin)");
-                    skipped += 1;
-                    step(msg);
-                    continue;
-                }
-                f = warp(&f, &r.transform);
+                f = warp(&f, &transform);
             }
+            stars::match_background(&mut f, ref_bg);
             f
         };
         let packed = Packed::from_frame(&frame);
