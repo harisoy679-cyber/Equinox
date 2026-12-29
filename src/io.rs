@@ -113,7 +113,8 @@ fn load_raw(path: &Path, use_wb: bool) -> Result<Frame> {
                     *o = (samples[y * w + x] - b) / (wl - b);
                 }
             });
-            let data = demosaic_bilinear(&norm, w, h, &pattern);
+            let norm = remove_hot_pixels(&norm, w, h);
+        let data = demosaic_bilinear(&norm, w, h, &pattern);
             Frame { w, h, data }
         }
         3 => {
@@ -156,6 +157,24 @@ fn load_raw(path: &Path, use_wb: bool) -> Result<Frame> {
         frame = out;
     }
     Ok(frame)
+}
+
+/// Replace isolated bright pixels with the average of same-colour neighbours.
+fn remove_hot_pixels(raw: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let mut out = raw.to_vec();
+    for y in 2..h.saturating_sub(2) {
+        for x in 2..w.saturating_sub(2) {
+            let i = y * w + x;
+            let near = [i - w - 1, i - w, i - w + 1, i - 1, i + 1, i + w - 1, i + w, i + w + 1]
+                .iter()
+                .map(|&j| raw[j])
+                .fold(f32::MIN, f32::max);
+            if raw[i] - near > near.max(0.06) {
+                out[i] = (raw[i - 2] + raw[i + 2] + raw[i - 2 * w] + raw[i + 2 * w]) * 0.25;
+            }
+        }
+    }
+    out
 }
 
 /// Bilinear demosaic. `pattern[y % 6][x % 6]` gives the CFA colour (0=R, 1=G, 2=B, 3=G2).
