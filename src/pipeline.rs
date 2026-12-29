@@ -10,6 +10,7 @@ use crate::stack::{self, Packed, StackParams};
 use anyhow::{bail, Result};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Instant;
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -104,6 +105,7 @@ fn run_inner(
     cancel: &AtomicBool,
     report: &(dyn Fn(Event) + Sync),
 ) -> Result<Outcome> {
+    let pipeline_started = Instant::now();
     let lights = io::expand_paths(&s.lights)?;
     let darks = io::expand_paths(&s.darks)?;
     let flats = io::expand_paths(&s.flats)?;
@@ -123,7 +125,9 @@ fn run_inner(
 
     // Reference frame (also decides the preview scale factor).
     let ref_idx = s.reference.min(n - 1);
+    let ref_started = Instant::now();
     let ref_raw = io::load(&lights[ref_idx], s.use_wb)?;
+    let ref_decode_ms = ref_started.elapsed().as_secs_f64() * 1000.0;
     let scale = match s.preview_max {
         Some(m) if m > 0 => ref_raw.w.max(ref_raw.h).div_ceil(m).max(1),
         _ => {
@@ -186,16 +190,18 @@ fn run_inner(
     let mem_mb = (w * h * 3 * 2 * n) as f64 / 1e6;
     report(Event::Log(format!("Perkiraan memori frame: {:.0} MB", mem_mb)));
 
-    // Process lights.
+    // Process lights. Timings include decode, calibration, alignment, warp and packing.
+    let lights_started = Instant::now();
     let mut ref_opt = Some(ref_frame);
     let mut packed: Vec<Option<Packed>> = (0..n).map(|_| None).collect();
     let mut skipped = 0usize;
     for (i, path) in lights.iter().enumerate() {
+        let frame_started = Instant::now();
         check(cancel)?;
         if i == ref_idx {
             let f = ref_opt.take().unwrap();
             packed[i] = Some(Packed::from_frame(&f));
-            step(format!("Light {}/{}: {} (referensi)", i + 1, n, path.display()));
+            step(format!("Light {}/{}: {} (referensi, decode {:.0} ms)", i + 1, n, path.display(), ref_decode_ms));
             continue;
         }
         let mut f = io::load(path, s.use_wb)?.downscale(scale);
@@ -236,12 +242,17 @@ fn run_inner(
             f = warp(&f, &r.transform);
         }
         packed[i] = Some(Packed::from_frame(&f));
+        msg.push_str(&format!(" | total {:.0} ms", frame_started.elapsed().as_secs_f64() * 1000.0));
         step(msg);
     }
+    report(Event::Log(format!("Waktu pemrosesan seluruh light: {:.2} s ({:.0} ms/frame rata-rata, termasuk decode/alignment/packing)", lights_started.elapsed().as_secs_f64(), lights_started.elapsed().as_secs_f64() * 1000.0 / n as f64)));
     let frames: Vec<Packed> = packed.into_iter().flatten().collect();
     let used = frames.len();
     report(Event::Log(format!("Menumpuk {} frame ({:?})...", used, s.stack.mode)));
+    let stack_started = Instant::now();
     let frame = stack::stack(&frames, w, h, &s.stack, cancel)?;
+    report(Event::Log(format!("Waktu integrasi: {:.2} s", stack_started.elapsed().as_secs_f64())));
+    report(Event::Log(format!("Waktu pipeline (tanpa encoding/penyimpanan): {:.2} s", pipeline_started.elapsed().as_secs_f64())));
     step("Selesai menumpuk".into());
     Ok(Outcome { frame, used, skipped, any_raw })
 }
