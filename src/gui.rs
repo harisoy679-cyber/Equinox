@@ -5,6 +5,8 @@ use crate::io;
 use crate::output::{to_display, OutputParams};
 use crate::pipeline::{self, Event, Settings};
 use crate::stack::{Mode, StackParams};
+
+mod theme;
 use eframe::egui;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -701,6 +703,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.styled {
             self.styled = true;
+            theme::apply(ctx);
             if cfg!(target_os = "android") {
                 ctx.set_zoom_factor(1.25);
                 ctx.style_mut(|s| {
