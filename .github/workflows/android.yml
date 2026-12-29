@@ -8,6 +8,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "src/**"
+      - "benches/**"
       - ".github/workflows/android.yml"
 
 permissions:
@@ -49,3 +50,11 @@ jobs:
           path: target/debug/apk/framestack.apk
           if-no-files-found: error
           retention-days: 14
+
+  benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run release stacking benchmark
+        run: cargo bench --bench stack_bench
