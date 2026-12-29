@@ -94,7 +94,7 @@ fn emit_preview(
 ) -> Result<()> {
     let all: Vec<&Packed> = packed.iter().flatten().collect();
     if all.is_empty() { return Ok(()); }
-    let sampled = all.len().min(16);
+    let sampled = all.len();
     let preview_frames: Vec<Packed> = (0..sampled).map(|i| {
         let index = if sampled == 1 { 0 } else { i * (all.len() - 1) / (sampled - 1) };
         preview_pack(all[index], w, h, factor)
@@ -241,7 +241,7 @@ fn run_inner(
     let mut packed: Vec<Option<Packed>> = (0..n).map(|_| None).collect();
     let mut skipped = 0usize;
     let preview_factor = w.max(h).div_ceil(480).max(1);
-    let preview_interval = (n / 20).max(2).min(n);
+    let preview_interval = 1;
     let mut processed = 0usize;
     for (i, path) in lights.iter().enumerate() {
         let frame_started = Instant::now();
