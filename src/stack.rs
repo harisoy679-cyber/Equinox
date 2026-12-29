@@ -93,7 +93,7 @@ fn mean(v: &[f32]) -> f32 {
     v.iter().sum::<f32>() / v.len() as f32
 }
 
-fn reduce(p: &StackParams, v: &mut Vec<f32>) -> f32 {
+fn reduce(p: &StackParams, v: &mut Vec<f32>, deviations: &mut Vec<f32>) -> f32 {
     let n = v.len();
     if n == 0 {
         return 0.0;
@@ -127,28 +127,34 @@ fn reduce(p: &StackParams, v: &mut Vec<f32>) -> f32 {
             mean(&v[trim..n - trim])
         }
         Mode::Sigma => {
+            // Median/MAD clipping resists isolated hot pixels and transient outliers.
+            // The deviation buffer is reused per Rayon worker (no per-pixel allocation).
             let mut active = v.len();
             for _ in 0..p.iterations.max(1) {
-                let slice = &mut v[..active];
-                let m = mean(slice);
-                let variance = slice.iter().map(|x| (x - m) * (x - m)).sum::<f32>()
-                    / active as f32;
-                let sd = variance.sqrt();
-                if sd <= 1e-9 {
-                    break;
-                }
-                let lo = m - p.kappa_low * sd;
-                let hi = m + p.kappa_high * sd;
+                if active < 3 { break; }
+                let mid = active / 2;
+                v[..active].select_nth_unstable_by(mid, f32::total_cmp);
+                let centre = if active % 2 == 1 { v[mid] } else {
+                    let lower = v[..mid].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    (lower + v[mid]) * 0.5
+                };
+                deviations.clear();
+                deviations.extend(v[..active].iter().map(|x| (x - centre).abs()));
+                let dm = deviations.len() / 2;
+                deviations.select_nth_unstable_by(dm, f32::total_cmp);
+                let mad = if deviations.len() % 2 == 1 { deviations[dm] } else {
+                    let lower = deviations[..dm].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    (lower + deviations[dm]) * 0.5
+                };
+                let sigma = (mad * 1.4826).max(1e-7);
+                let lo = centre - p.kappa_low.max(0.1) * sigma;
+                let hi = centre + p.kappa_high.max(0.1) * sigma;
                 let mut keep = 0;
                 for j in 0..active {
-                    if slice[j] >= lo && slice[j] <= hi {
-                        slice.swap(keep, j);
-                        keep += 1;
-                    }
+                    let x = v[j];
+                    if x >= lo && x <= hi { v.swap(keep, j); keep += 1; }
                 }
-                if keep == 0 || keep == active {
-                    break;
-                }
+                if keep == 0 || keep == active { break; }
                 active = keep;
             }
             mean(&v[..active])
@@ -275,8 +281,8 @@ pub fn stack(
         Mode::Median | Mode::Sigma | Mode::Minmax => {
             let n = frames.len();
             out.data.par_iter_mut().enumerate().for_each_init(
-                || Vec::with_capacity(n),
-                |scratch, (i, dst)| {
+                || (Vec::with_capacity(n), Vec::with_capacity(n)),
+                |(scratch, deviations), (i, dst)| {
                     if cancel.load(Ordering::Relaxed) {
                         return;
                     }
@@ -287,7 +293,7 @@ pub fn stack(
                             scratch.push(decode(sample));
                         }
                     }
-                    *dst = reduce(p, scratch);
+                    *dst = reduce(p, scratch, deviations);
                 },
             );
         }
@@ -309,27 +315,28 @@ mod tests {
     #[test]
     fn reductions() {
         let base = vec![0.1, 0.2, 0.3, 0.4, 0.9];
-        let mut v = base.clone();
-        assert!((reduce(&params(Mode::Mean), &mut v) - 0.38).abs() < 1e-5);
-        let mut v = base.clone();
-        assert!((reduce(&params(Mode::Median), &mut v) - 0.3).abs() < 1e-5);
-        let mut v = base.clone();
-        assert!((reduce(&params(Mode::Max), &mut v) - 0.9).abs() < 1e-5);
-        let mut v = base.clone();
-        assert!((reduce(&params(Mode::Min), &mut v) - 0.1).abs() < 1e-5);
-        let mut v = base.clone();
-        assert!((reduce(&params(Mode::Sum), &mut v) - 1.9).abs() < 1e-5);
-        let mut v = base.clone();
-        assert!((reduce(&params(Mode::Minmax), &mut v) - 0.3).abs() < 1e-5);
+        let mut v = base.clone(); let mut d = Vec::new();
+        assert!((reduce(&params(Mode::Mean), &mut v, &mut d) - 0.38).abs() < 1e-5);
+        let mut v = base.clone(); let mut d = Vec::new();
+        assert!((reduce(&params(Mode::Median), &mut v, &mut d) - 0.3).abs() < 1e-5);
+        let mut v = base.clone(); let mut d = Vec::new();
+        assert!((reduce(&params(Mode::Max), &mut v, &mut d) - 0.9).abs() < 1e-5);
+        let mut v = base.clone(); let mut d = Vec::new();
+        assert!((reduce(&params(Mode::Min), &mut v, &mut d) - 0.1).abs() < 1e-5);
+        let mut v = base.clone(); let mut d = Vec::new();
+        assert!((reduce(&params(Mode::Sum), &mut v, &mut d) - 1.9).abs() < 1e-5);
+        let mut v = base.clone(); let mut d = Vec::new();
+        assert!((reduce(&params(Mode::Minmax), &mut v, &mut d) - 0.3).abs() < 1e-5);
     }
 
     #[test]
     fn sigma_rejects_outlier() {
-        let mut v = vec![0.5; 20];
+        let mut v = vec![0.49, 0.50, 0.51, 0.50, 0.49, 0.51, 0.50, 0.50, 0.49, 0.51];
         v.push(5.0);
         let mut p = params(Mode::Sigma);
         p.kappa_high = 2.0;
-        assert!((reduce(&p, &mut v) - 0.5).abs() < 1e-4);
+        let mut d = Vec::new();
+        assert!((reduce(&p, &mut v, &mut d) - 0.5).abs() < 1e-4);
     }
 
     #[test]
@@ -337,7 +344,8 @@ mod tests {
         let mut v = vec![1.0, 0.0, 0.0];
         let mut p = params(Mode::Trails);
         p.decay = 0.5;
-        assert!((reduce(&p, &mut v) - 0.25).abs() < 1e-6);
+        let mut d = Vec::new();
+        assert!((reduce(&p, &mut v, &mut d) - 0.25).abs() < 1e-6);
     }
 
     #[test]
@@ -356,7 +364,8 @@ mod tests {
             let p = params(mode);
             let got = reduce_streaming(&frames, 0, mode, p.decay);
             let mut reference = values.to_vec();
-            let expected = reduce(&p, &mut reference);
+            let mut deviations = Vec::new();
+            let expected = reduce(&p, &mut reference, &mut deviations);
             assert!((got - expected).abs() < 1e-4, "{mode:?}: {got} != {expected}");
         }
     }
