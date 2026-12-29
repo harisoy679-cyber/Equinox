@@ -63,15 +63,23 @@ pub enum Event {
 
 /// Build a low-resolution packed snapshot without cloning full-resolution frame buffers.
 fn preview_pack(frame: &Packed, w: usize, h: usize, factor: usize) -> Packed {
-    let nw = (w / factor).max(1);
-    let nh = (h / factor).max(1);
+    let (nw, nh) = ((w / factor).max(1), (h / factor).max(1));
     let mut data = Vec::with_capacity(nw * nh * 3);
     for y in 0..nh {
-        let sy = (y * factor + factor / 2).min(h - 1);
         for x in 0..nw {
-            let sx = (x * factor + factor / 2).min(w - 1);
-            let i = (sy * w + sx) * 3;
-            data.extend_from_slice(&frame.0[i..i + 3]);
+            for c in 0..3 {
+                let (mut sum, mut k) = (0.0f32, 0u32);
+                for sy in y * factor..((y + 1) * factor).min(h) {
+                    for sx in x * factor..((x + 1) * factor).min(w) {
+                        let s = frame.0[(sy * w + sx) * 3 + c];
+                        if s != stack::INVALID {
+                            sum += stack::decode(s);
+                            k += 1;
+                        }
+                    }
+                }
+                data.push(if k == 0 { stack::INVALID } else { stack::encode(sum / k as f32) });
+            }
         }
     }
     Packed(data)
@@ -233,7 +241,7 @@ fn run_inner(
     let mut packed: Vec<Option<Packed>> = (0..n).map(|_| None).collect();
     let mut skipped = 0usize;
     let preview_factor = w.max(h).div_ceil(480).max(1);
-    let preview_interval = (n / 20).max(2).min(n);
+    let preview_interval = (n / 40).max(1);
     let mut processed = 0usize;
     for (i, path) in lights.iter().enumerate() {
         let frame_started = Instant::now();
