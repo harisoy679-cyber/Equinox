@@ -8,6 +8,7 @@ pub mod mask;
 pub mod output;
 pub mod pipeline;
 pub mod stack;
+pub mod theme;
 
 #[cfg(feature = "gui")]
 pub mod gui;
