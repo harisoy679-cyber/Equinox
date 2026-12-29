@@ -69,8 +69,8 @@ fn preview_pack(frame: &Packed, w: usize, h: usize, factor: usize) -> Packed {
         for x in 0..nw {
             for c in 0..3 {
                 let (mut sum, mut k) = (0.0f32, 0u32);
-                for sy in y * factor..((y + 1) * factor).min(h) {
-                    for sx in x * factor..((x + 1) * factor).min(w) {
+                for sy in (y * factor..((y + 1) * factor).min(h)).step_by((factor / 2).max(1)) {
+                    for sx in (x * factor..((x + 1) * factor).min(w)).step_by((factor / 2).max(1)) {
                         let s = frame.0[(sy * w + sx) * 3 + c];
                         if s != stack::INVALID {
                             sum += stack::decode(s);
@@ -241,7 +241,7 @@ fn run_inner(
     let mut packed: Vec<Option<Packed>> = (0..n).map(|_| None).collect();
     let mut skipped = 0usize;
     let preview_factor = w.max(h).div_ceil(480).max(1);
-    let preview_interval = (n / 40).max(1);
+    let preview_interval = (n / 20).max(2).min(n);
     let mut processed = 0usize;
     for (i, path) in lights.iter().enumerate() {
         let frame_started = Instant::now();
