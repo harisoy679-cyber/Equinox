@@ -358,13 +358,11 @@ impl App {
                 let disp = to_display(&out.frame, &settings.output, out.any_raw);
                 let mut info = format!("{} frame dipakai, {} dilewati", out.used, out.skipped);
                 if !preview {
-                    if let Some(parent) = out_path.parent() {
-                        if !parent.as_os_str().is_empty() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                    }
+                    // One save call per successful stack. io::save writes to a
+                    // hidden temporary file and atomically replaces this single
+                    // destination, so reruns do not create duplicate result files.
                     io::save(&out_path, &disp, settings.output.bits)?;
-                    info.push_str(&format!(" → disimpan ke {}", out_path.display()));
+                    info.push_str(&format!(" → satu hasil disimpan: {}", out_path.display()));
                 }
                 let f = disp.w.max(disp.h).div_ceil(1600).max(1);
                 let small = disp.downscale(f);
