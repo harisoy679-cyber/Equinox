@@ -165,7 +165,7 @@ fn reduce(p: &StackParams, v: &mut Vec<f32>, deviations: &mut Vec<f32>) -> f32 {
 /// Fast reducers avoid allocating and filling a scratch vector for every channel.
 /// This is the common path for Mean/Max/Min/Sum/Trails on large mobile stacks.
 #[inline]
-fn reduce_streaming(frames: &[Packed], i: usize, mode: Mode, decay: f32) -> f32 {
+fn reduce_streaming(frames: &[&Packed], i: usize, mode: Mode, decay: f32) -> f32 {
     let mut count = 0usize;
     let mut acc = match mode {
         Mode::Max => f32::NEG_INFINITY,
@@ -201,7 +201,7 @@ fn reduce_streaming(frames: &[Packed], i: usize, mode: Mode, decay: f32) -> f32 
 /// Combine frames into one. Parallelized by output sample; fast modes stream
 /// through packed frames without per-sample heap allocation.
 pub fn stack(
-    frames: &[Packed],
+    frames: &[&Packed],
     w: usize,
     h: usize,
     p: &StackParams,
@@ -359,7 +359,8 @@ mod tests {
     #[test]
     fn streaming_modes_match_reference() {
         let values = [0.1f32, 0.2, 0.3, 0.4];
-        let frames: Vec<Packed> = values.iter().map(|&v| Packed(vec![encode(v)])).collect();
+        let owned: Vec<Packed> = values.iter().map(|&v| Packed(vec![encode(v)])).collect();
+        let frames: Vec<&Packed> = owned.iter().collect();
         for mode in [Mode::Mean, Mode::Max, Mode::Min, Mode::Sum, Mode::Trails] {
             let p = params(mode);
             let got = reduce_streaming(&frames, 0, mode, p.decay);
@@ -372,7 +373,8 @@ mod tests {
 
     #[test]
     fn invalid_samples_are_ignored() {
-        let frames = vec![Packed(vec![INVALID]), Packed(vec![encode(0.4)])];
+        let owned = vec![Packed(vec![INVALID]), Packed(vec![encode(0.4)])];
+        let frames: Vec<&Packed> = owned.iter().collect();
         let got = reduce_streaming(&frames, 0, Mode::Mean, 0.9);
         assert!((got - 0.4).abs() < 1e-4);
     }
