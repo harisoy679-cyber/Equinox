@@ -1,6 +1,7 @@
 use anyhow::{bail, Result};
 use clap::Parser;
 use framestack::align::AlignMode;
+use framestack::mask::SkyOptions;
 use framestack::output::{to_display, OutputParams};
 use framestack::pipeline::{self, Event, Settings};
 use framestack::stack::{Mode, StackParams};
@@ -58,6 +59,18 @@ struct Cli {
     /// Lewati frame dengan keyakinan alignment di bawah nilai ini
     #[arg(long, default_value_t = 0.01)]
     min_confidence: f32,
+
+    /// Gambar mask: putih = langit, hitam = daratan
+    #[arg(long)]
+    sky_mask: Option<PathBuf>,
+
+    /// Ambil daratan dari tumpukan tanpa alignment
+    #[arg(long, requires = "sky_mask")]
+    freeze_ground: bool,
+
+    /// Lebar transisi di batas mask (piksel)
+    #[arg(long, default_value_t = 16)]
+    mask_feather: usize,
 
     /// Sigma clipping: batas bawah (kali sigma)
     #[arg(long, default_value_t = 2.5)]
@@ -153,11 +166,18 @@ fn main() -> Result<()> {
     };
 
     let cancel = AtomicBool::new(false);
-    let outcome = pipeline::run(&settings, &cancel, &|e| {
+    let report = |e: Event| {
         if let Event::Log(m) = e {
             eprintln!("{m}");
         }
-    })?;
+    };
+    let outcome = match cli.sky_mask {
+        Some(mask) => {
+            let sky = SkyOptions { mask, freeze_ground: cli.freeze_ground, feather: cli.mask_feather };
+            pipeline::run_with_sky(&settings, &sky, &cancel, &report)?
+        }
+        None => pipeline::run(&settings, &cancel, &report)?,
+    };
     if outcome.used == 0 {
         bail!("semua frame dilewati");
     }
