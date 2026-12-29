@@ -1,0 +1,28 @@
+name: Ganti Nama
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  nama:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ganti nama menjadi Equinox
+        run: |
+          sed -i 's/^label = "FrameStack"/label = "Equinox"/' Cargo.toml
+          find src -name '*.rs' -exec sed -i 's/heading("FrameStack")/heading("Equinox")/g' {} +
+      - name: Simpan perubahan
+        run: |
+          git diff --stat
+          if git diff --quiet; then
+            echo "Tidak ada nama yang perlu diganti"
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Ganti nama menjadi Equinox"
+          git push
