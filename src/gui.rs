@@ -334,6 +334,17 @@ impl App {
             self.status = "Isi nama file output.".into();
             return;
         }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let ext = out_path.extension().and_then(|e| e.to_str()).unwrap_or("png");
+        let out_path = out_path.with_file_name(format!("FrameStack_{stamp}.{ext}"));
+        if !preview {
+            if let Some(dir) = out_path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+        }
         let (tx, rx) = channel::<Msg>();
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = cancel.clone();
