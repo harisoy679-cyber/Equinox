@@ -16,13 +16,15 @@ fn main() {
         })
         .collect();
 
+    let borrowed: Vec<&Packed> = frames.iter().collect();
+
     println!("FrameStack stack benchmark: {w}x{h} RGB, {n} frames");
     println!("Input: {:.1} MiB", (samples * n * std::mem::size_of::<u16>()) as f64 / 1048576.0);
     for mode in [Mode::Mean, Mode::Max, Mode::Min, Mode::Sum, Mode::Trails, Mode::Median, Mode::Minmax, Mode::Sigma] {
         let params = StackParams { mode, ..Default::default() };
         let cancel = AtomicBool::new(false);
         // Warm-up
-        let _ = stack::stack(&frames, w, h, &params, &cancel).expect("warm-up failed");
+        let _ = stack::stack(&borrowed, w, h, &params, &cancel).expect("warm-up failed");
         let start = Instant::now();
         let out = stack::stack(&frames, w, h, &params, &cancel).expect("benchmark failed");
         let elapsed = start.elapsed();
