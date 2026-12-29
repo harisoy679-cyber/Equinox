@@ -46,6 +46,7 @@ lto = "thin"
 package = "com.framestack.app"
 apk_name = "framestack"
 build_targets = ["aarch64-linux-android"]
+resources = "res"
 
 [package.metadata.android.sdk]
 min_sdk_version = 26
@@ -53,9 +54,10 @@ target_sdk_version = 34
 
 [package.metadata.android.application]
 label = "FrameStack"
+icon = "@drawable/ic_launcher"
 
 [package.metadata.android.application.activity]
-orientation = "landscape"
+orientation = "portrait"
 
 [[package.metadata.android.uses_permission]]
 name = "android.permission.READ_EXTERNAL_STORAGE"
