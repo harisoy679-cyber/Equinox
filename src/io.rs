@@ -260,6 +260,9 @@ pub fn resolve_output(path: &Path, format: Option<OutputFormat>) -> Result<PathB
 /// Save a display-ready frame (0..1). PNG and TIFF support 8/16-bit RGB;
 /// JPEG is always written as 8-bit RGB. The encoder is selected explicitly.
 pub fn save(path: &Path, frame: &Frame, bits: u8) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SAVE_ID: AtomicU64 = AtomicU64::new(0);
     let format = OutputFormat::from_path(path).ok_or_else(|| {
         anyhow!("ekstensi output tidak dikenali: {} (gunakan .png, .tif/.tiff atau .jpg/.jpeg)", path.display())
     })?;
@@ -270,24 +273,40 @@ pub fn save(path: &Path, frame: &Frame, bits: u8) -> Result<()> {
         }
     }
 
-    let (w, h) = (frame.w as u32, frame.h as u32);
-    if bits > 8 && format.supports_16bit() {
-        let data: Vec<u16> = frame
-            .data
-            .par_iter()
-            .map(|&v| (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16)
-            .collect();
-        let img: ImageBuffer<Rgb<u16>, Vec<u16>> =
-            ImageBuffer::from_raw(w, h, data).ok_or_else(|| anyhow!("buffer output tidak valid"))?;
-        img.save_with_format(path, image_format(format))
-            .with_context(|| format!("gagal menyimpan {}", path.display()))?;
-    } else {
-        let img: ImageBuffer<Rgb<u8>, Vec<u8>> =
-            ImageBuffer::from_raw(w, h, to_rgb8(&frame.data)).ok_or_else(|| anyhow!("buffer output tidak valid"))?;
-        img.save_with_format(path, image_format(format))
-            .with_context(|| format!("gagal menyimpan {}", path.display()))?;
+    // Encode once to a hidden temporary sibling, then atomically replace the
+    // destination. The FrameStack folder therefore contains one final result,
+    // never a second copy or a partially-written output.
+    let id = SAVE_ID.fetch_add(1, Ordering::Relaxed);
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let temp = parent.join(format!(".framestack-{}-{id}.tmp", std::process::id()));
+
+    let write_result = (|| -> Result<()> {
+        let (w, h) = (frame.w as u32, frame.h as u32);
+        if bits > 8 && format.supports_16bit() {
+            let data: Vec<u16> = frame
+                .data
+                .par_iter()
+                .map(|&v| (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16)
+                .collect();
+            let img: ImageBuffer<Rgb<u16>, Vec<u16>> =
+                ImageBuffer::from_raw(w, h, data).ok_or_else(|| anyhow!("buffer output tidak valid"))?;
+            img.save_with_format(&temp, image_format(format))
+                .with_context(|| format!("gagal menulis hasil sementara untuk {}", path.display()))?;
+        } else {
+            let img: ImageBuffer<Rgb<u8>, Vec<u8>> =
+                ImageBuffer::from_raw(w, h, to_rgb8(&frame.data)).ok_or_else(|| anyhow!("buffer output tidak valid"))?;
+            img.save_with_format(&temp, image_format(format))
+                .with_context(|| format!("gagal menulis hasil sementara untuk {}", path.display()))?;
+        }
+        std::fs::rename(&temp, path)
+            .with_context(|| format!("gagal mengganti file output {}", path.display()))?;
+        Ok(())
+    })();
+
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&temp);
     }
-    Ok(())
+    write_result
 }
 
 fn image_format(format: OutputFormat) -> image::ImageFormat {
