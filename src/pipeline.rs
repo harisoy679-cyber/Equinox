@@ -294,12 +294,7 @@ fn run_inner(
         step(msg);
         processed += 1;
         if processed % preview_interval == 0 || processed == n {
-            let refs: Vec<Packed> = packed.iter().flatten().map(|f| preview_pack(f, w, h, preview_factor)).collect();
-            let borrowed: Vec<&Packed> = refs.iter().collect();
-            if !borrowed.is_empty() {
-                let preview = stack::stack(&borrowed, (w / preview_factor).max(1), (h / preview_factor).max(1), &s.stack, cancel)?;
-                report(Event::Preview { frame: preview, used: borrowed.len(), any_raw });
-            }
+            emit_preview(&packed, w, h, preview_factor, &s.stack, cancel, any_raw, report)?;
         }
     }
     report(Event::Log(format!("Waktu pemrosesan seluruh light: {:.2} s ({:.0} ms/frame rata-rata, termasuk decode/alignment/packing)", lights_started.elapsed().as_secs_f64(), lights_started.elapsed().as_secs_f64() * 1000.0 / n as f64)));
