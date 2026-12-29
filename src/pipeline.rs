@@ -4,6 +4,7 @@ use crate::align::{warp, AlignMode, Aligner};
 use crate::calibrate::Calibration;
 use crate::frame::Frame;
 use crate::io;
+use crate::mask::{self, SkyOptions};
 use crate::output::OutputParams;
 use crate::stack::{self, Packed, StackParams};
 use anyhow::{bail, Result};
@@ -74,6 +75,35 @@ fn check(cancel: &AtomicBool) -> Result<()> {
 }
 
 pub fn run(s: &Settings, cancel: &AtomicBool, report: &(dyn Fn(Event) + Sync)) -> Result<Outcome> {
+    run_inner(s, None, cancel, report)
+}
+
+/// Like [`run`], but aligns on the sky area of a mask only.
+pub fn run_with_sky(
+    s: &Settings,
+    sky: &SkyOptions,
+    cancel: &AtomicBool,
+    report: &(dyn Fn(Event) + Sync),
+) -> Result<Outcome> {
+    let mut out = run_inner(s, Some(&sky.mask), cancel, report)?;
+    if sky.freeze_ground {
+        report(Event::Log("Menumpuk daratan tanpa alignment...".into()));
+        let mut still = s.clone();
+        still.align = AlignMode::None;
+        let ground = run_inner(&still, None, cancel, report)?;
+        let (w, h) = out.frame.dims();
+        let plane = mask::load(&sky.mask, w, h)?;
+        out.frame = mask::blend(&out.frame, &ground.frame, &plane, sky.feather);
+    }
+    Ok(out)
+}
+
+fn run_inner(
+    s: &Settings,
+    sky_path: Option<&PathBuf>,
+    cancel: &AtomicBool,
+    report: &(dyn Fn(Event) + Sync),
+) -> Result<Outcome> {
     let lights = io::expand_paths(&s.lights)?;
     let darks = io::expand_paths(&s.darks)?;
     let flats = io::expand_paths(&s.flats)?;
@@ -142,9 +172,13 @@ pub fn run(s: &Settings, cancel: &AtomicBool, report: &(dyn Fn(Event) + Sync)) -
     cal.check_size(w, h)?;
 
     cal.apply(&mut ref_frame);
+    let sky = sky_path.map(|p| mask::load(p, w, h)).transpose()?;
     let aligner = if s.align != AlignMode::None {
         report(Event::Log("Menyiapkan alignment...".into()));
-        Some(Aligner::new(&ref_frame, s.align, s.max_rotation))
+        Some(match &sky {
+            Some(m) => Aligner::new(&mask::sky_only(&ref_frame, m), s.align, s.max_rotation),
+            None => Aligner::new(&ref_frame, s.align, s.max_rotation),
+        })
     } else {
         None
     };
@@ -182,7 +216,10 @@ pub fn run(s: &Settings, cancel: &AtomicBool, report: &(dyn Fn(Event) + Sync)) -
         cal.apply(&mut f);
         let mut msg = format!("Light {}/{}: {}", i + 1, n, path.display());
         if let Some(al) = &aligner {
-            let r = al.estimate(&f);
+            let r = match &sky {
+                Some(m) => al.estimate(&mask::sky_only(&f, m)),
+                None => al.estimate(&f),
+            };
             msg.push_str(&format!(
                 " | dx={:.2} dy={:.2} rot={:.3}° conf={:.3}",
                 r.transform.dx,
