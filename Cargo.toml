@@ -44,7 +44,8 @@ ndk-context = "0.1"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
+codegen-units = 1
 
 # ---- Android packaging (cargo-apk): cargo apk build --release --lib
 [package.metadata.android]
