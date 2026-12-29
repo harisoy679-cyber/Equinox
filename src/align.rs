@@ -144,22 +144,37 @@ fn box_blur(img: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     out
 }
 
-/// Replace NaNs with the mean of valid samples, then remove low frequencies.
+/// Keep only small bright spots (stars); edges and gradients are removed.
 fn prepare_plane(mut plane: Vec<f32>, w: usize, h: usize) -> Vec<f32> {
-    let (sum, cnt) = plane
-        .iter()
-        .filter(|v| v.is_finite())
-        .fold((0f64, 0usize), |(s, c), &v| (s + v as f64, c + 1));
-    let mean = if cnt > 0 { (sum / cnt as f64) as f32 } else { 0.0 };
     for v in plane.iter_mut() {
         if !v.is_finite() {
-            *v = mean;
+            *v = 0.0;
         }
     }
-    let r = (w.min(h) / 32).clamp(2, 24);
-    let low = box_blur(&plane, w, h, r);
-    plane.par_iter_mut().zip(low.par_iter()).for_each(|(v, l)| *v -= *l);
-    plane
+    let mut med = plane.clone();
+    for y in 1..h.saturating_sub(1) {
+        for x in 1..w.saturating_sub(1) {
+            let mut n = [0.0f32; 9];
+            for k in 0..9 {
+                n[k] = plane[(y + k / 3 - 1) * w + x + k % 3 - 1];
+            }
+            n.sort_unstable_by(f32::total_cmp);
+            med[y * w + x] = n[4];
+        }
+    }
+    const S: usize = 5;
+    let mut out = vec![0.0f32; w * h];
+    for y in S..h.saturating_sub(S) {
+        for x in S..w.saturating_sub(S) {
+            let i = y * w + x;
+            let around = [S, S * w, S * w + S, S * w - S]
+                .iter()
+                .map(|&o| (med[i - o] + med[i + o]) * 0.5)
+                .fold(f32::MIN, f32::max);
+            out[i] = (med[i] - around).max(0.0);
+        }
+    }
+    out
 }
 
 /// Phase correlation against a fixed reference image.
