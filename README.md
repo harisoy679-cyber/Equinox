@@ -42,8 +42,7 @@ cargo apk build --release --lib
 APK ada di `target/release/apk/`. Workflow GitHub Actions (`.github/workflows/ci.yml`) membangunnya otomatis.
 
 Catatan Android:
-- Saat pertama dibuka, aplikasi meminta izin membaca foto. Jika folder DCIM/Pictures kosong, izinkan manual di
-  Pengaturan > Aplikasi > **Equinox** > Izin.
+- Saat pertama dibuka, Equinox meminta izin Android untuk mengakses foto. Pilih Izinkan agar foto di DCIM/Pictures dapat dibaca. Jika izin ditolak, berikan melalui Pengaturan > Aplikasi > **Equinox** > Izin > Foto.
 - Folder default hasil Android: `Pictures/FrameStack/`. Hasil TIFF disimpan sebagai TIFF asli, bukan PNG yang hanya diganti ekstensi.
 - Memori: setiap frame disimpan 16-bit RGB di RAM (foto 12 MP ≈ 72 MB/frame). Gunakan Preview atau
   jumlah frame lebih sedikit pada ponsel dengan RAM kecil.
